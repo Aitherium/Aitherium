@@ -1,0 +1,85 @@
+# roboflow-blackwell — Universal GPU inference image
+# Supports Maxwell (sm_50) through Blackwell (sm_120) via PyTorch 2.9 + CUDA 12.9
+#
+# Build:  docker build -t roboflow-blackwell:latest -f Dockerfile.roboflow-blackwell .
+# Run:    docker run --rm --gpus all -p 9001:9001 roboflow-blackwell:latest
+
+# ── Stage 1: Builder ──
+FROM nvidia/cuda:12.9.1-devel-ubuntu22.04 AS builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV TORCH_CUDA_ARCH_LIST="5.0;6.0;7.0;7.5;8.0;8.6;8.9;9.0;10.0;12.0+PTX"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3.11 python3.11-dev python3.11-venv python3-pip \
+    libgl1 libglib2.0-0 libsm6 libxext6 libxrender1 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Make python3.11 the default
+RUN update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.11 1 \
+    && update-alternatives --set python3 /usr/bin/python3.11
+
+RUN python3 -m pip install --no-cache-dir --upgrade pip setuptools wheel
+
+# Install PyTorch 2.9 with CUDA 12.9 (includes sm_120 Blackwell kernels)
+RUN python3 -m pip install --no-cache-dir \
+    torch torchvision --index-url https://download.pytorch.org/whl/cu129
+
+# pycuda compiles against CUDA dev headers here, carries to runtime via site-packages copy
+RUN python3 -m pip install --no-cache-dir pycuda
+
+# Install Roboflow inference server + all HTTP/GPU deps
+RUN python3 -m pip install --no-cache-dir \
+    "inference[gpu]" "inference-cli" "inference-sdk" \
+    "inference-models[onnx-cu12]" \
+    supervision numpy opencv-python-headless httpx \
+    uvicorn asgi-correlation-id fastapi-cprofile orjson
+
+# Replace CPU onnxruntime with GPU version
+# inference[gpu] pulls onnxruntime (CPU), but we need onnxruntime-gpu for CUDAExecutionProvider
+# inference 1.2.x requires onnxruntime<1.22.0, so pin accordingly
+RUN python3 -m pip uninstall -y onnxruntime && \
+    python3 -m pip install --no-cache-dir "onnxruntime-gpu>=1.20,<1.22"
+
+# Verify pycuda and onnxruntime-gpu at build time
+RUN python3 -c "import pycuda; print(f'pycuda {pycuda.VERSION_TEXT} built OK')" && \
+    python3 -c "import onnxruntime as ort; provs = ort.get_available_providers(); print(f'onnxruntime-gpu {ort.__version__} providers: {provs}')"
+
+# ── Stage 2: Runtime ──
+FROM nvidia/cuda:12.9.1-runtime-ubuntu22.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV NVIDIA_VISIBLE_DEVICES=all
+ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3.11 python3.11-venv \
+    libgl1 libglib2.0-0 libsm6 libxext6 libxrender1 \
+    libcudnn9-cuda-12 \
+    && rm -rf /var/lib/apt/lists/* \
+    && update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.11 1 \
+    && update-alternatives --set python3 /usr/bin/python3.11
+
+# Copy CUDA compiler + headers from builder (pycuda needs nvcc for JIT kernel compilation)
+COPY --from=builder /usr/local/cuda/bin/nvcc /usr/local/cuda/bin/nvcc
+COPY --from=builder /usr/local/cuda/bin/ptxas /usr/local/cuda/bin/ptxas
+COPY --from=builder /usr/local/cuda/bin/fatbinary /usr/local/cuda/bin/fatbinary
+COPY --from=builder /usr/local/cuda/nvvm /usr/local/cuda/nvvm
+COPY --from=builder /usr/local/cuda/include /usr/local/cuda/include
+ENV PATH="/usr/local/cuda/bin:${PATH}"
+
+# Copy installed packages from builder
+COPY --from=builder /usr/lib/python3/dist-packages /usr/lib/python3/dist-packages
+COPY --from=builder /usr/local/lib/python3.11/dist-packages /usr/local/lib/python3.11/dist-packages
+COPY --from=builder /usr/local/bin /usr/local/bin
+
+COPY gpu_http.py /app/gpu_http.py
+COPY entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
+
+# Create static directories required by inference HTTP API
+RUN mkdir -p /app/inference/landing/out/static /app/inference/landing/out/_next/static
+
+WORKDIR /app
+EXPOSE 9001
+ENTRYPOINT ["/entrypoint.sh"]
